@@ -3,7 +3,7 @@
   "name": "IMDb Importer",
   "version": "1.1.0",
   "minAppVersion": "0.15.0",
-  "author": "You",
+  "author": "totdy",
   "description": "Import movie info from IMDb into Markdown",
   "isDesktopOnly": false
 }
