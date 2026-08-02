@@ -1,5 +1,16 @@
 const { Plugin, Modal, Notice, PluginSettingTab, Setting } = require('obsidian');
 
+const MULTI_VALUE_FIELDS = new Set([
+  'Genre',
+  'Director',
+  'Writer',
+  'Actors',
+  'Language',
+  'Country',
+]);
+
+const IMPORTED_FILM_PATH = /^Shows\/data\/tt\d+\.md$/;
+
 module.exports = class ImdbImportPlugin extends Plugin {
   async onload() {
     // load saved settings
@@ -13,14 +24,15 @@ module.exports = class ImdbImportPlugin extends Plugin {
       id: 'ObsidianIMDBImport',
       name: 'Import film from IMDb ID',
       callback: () => {
-        new ImdbModal(this.app, async (filmId, watched) => {
-          await this.importFilm(filmId, watched);
+        new ImdbModal(this.app, async (filmId, watched, currentlyWatching) => {
+          await this.importFilm(filmId, watched, currentlyWatching);
         }).open();
       },
     });
+
   }
 
-  async importFilm(filmId, watched) {
+  async importFilm(filmId, watched, currentlyWatching) {
     if (!filmId) {
       new Notice('No IMDb ID provided.');
       return;
@@ -45,7 +57,7 @@ module.exports = class ImdbImportPlugin extends Plugin {
 
       // Convert JSON to YAML frontmatter
       const yaml = this.jsonToYaml(data);
-      const content = `---\nWatched: ${watched}\n${yaml}---\n`;
+      const content = `---\nWatched: ${this.yamlQuote(watched)}\nCurrently watching: ${Boolean(currentlyWatching)}\n${yaml}---\n`;
 
       // Save to Shows/data/filmID.md
       const filePath = `Shows/data/${filmId}.md`;
@@ -68,13 +80,115 @@ module.exports = class ImdbImportPlugin extends Plugin {
   jsonToYaml(obj) {
     const lines = [];
     for (const key in obj) {
+      if (key === 'Response') {
+        continue;
+      }
+
       let val = obj[key];
+
+      if (MULTI_VALUE_FIELDS.has(key)) {
+        const values = this.toMultiValueArray(val);
+        lines.push(`${key}:`);
+        for (const value of values) {
+          lines.push(`  - ${this.yamlQuote(value)}`);
+        }
+        continue;
+      }
+
       if (typeof val === 'object') {
         val = JSON.stringify(val);
       }
-      lines.push(`${key}: "${String(val).replace(/"/g, '\\"')}"`);
+      lines.push(`${key}: ${this.yamlQuote(val)}`);
     }
     return lines.join('\n') + '\n';
+  }
+
+  yamlQuote(value) {
+    return JSON.stringify(String(value));
+  }
+
+  toMultiValueArray(value) {
+    if (Array.isArray(value)) {
+      return value.map(item => String(item).trim()).filter(Boolean);
+    }
+
+    return String(value)
+      .split(',')
+      .map(item => item.trim())
+      .filter(Boolean);
+  }
+
+  getMigrationCandidates() {
+    const matchingFiles = this.app.vault
+      .getMarkdownFiles()
+      .filter(file => IMPORTED_FILM_PATH.test(file.path));
+
+    const candidates = matchingFiles.filter(file => {
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!frontmatter) {
+        return false;
+      }
+
+      const hasLegacyList = [...MULTI_VALUE_FIELDS].some(field => typeof frontmatter[field] === 'string');
+      const hasResponse = Object.prototype.hasOwnProperty.call(frontmatter, 'Response');
+      const missingCurrentlyWatching = !Object.prototype.hasOwnProperty.call(frontmatter, 'Currently watching');
+
+      return hasLegacyList || hasResponse || missingCurrentlyWatching;
+    });
+
+    return { matchingFiles, candidates };
+  }
+
+  previewMigration() {
+    const { matchingFiles, candidates } = this.getMigrationCandidates();
+
+    if (candidates.length === 0) {
+      new Notice(`No legacy imported films found (${matchingFiles.length} files checked).`);
+      return;
+    }
+
+    new MigrationConfirmModal(this.app, candidates.length, async () => {
+      await this.migrateFiles(candidates, matchingFiles.length);
+    }).open();
+  }
+
+  async migrateFiles(files, matchingFileCount) {
+    let migrated = 0;
+    let skipped = matchingFileCount - files.length;
+
+    for (const file of files) {
+      try {
+        await this.app.fileManager.processFrontMatter(file, frontmatter => {
+          let changed = false;
+          for (const field of MULTI_VALUE_FIELDS) {
+            if (typeof frontmatter[field] === 'string') {
+              frontmatter[field] = this.toMultiValueArray(frontmatter[field]);
+              changed = true;
+            }
+          }
+
+          if (Object.prototype.hasOwnProperty.call(frontmatter, 'Response')) {
+            delete frontmatter.Response;
+            changed = true;
+          }
+
+          if (!Object.prototype.hasOwnProperty.call(frontmatter, 'Currently watching')) {
+            frontmatter['Currently watching'] = false;
+            changed = true;
+          }
+
+          if (!changed) {
+            throw new Error('No legacy list fields found.');
+          }
+        });
+        migrated += 1;
+      } catch (err) {
+        console.error(`Failed to migrate ${file.path}`, err);
+        skipped += 1;
+      }
+    }
+
+    new Notice(`Migration complete: ${migrated} migrated, ${skipped} skipped.`);
   }
 };
 
@@ -87,28 +201,69 @@ class ImdbModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl('h2', { text: 'Enter IMDb ID' });
+    const form = contentEl.createEl('form');
+    form.createEl('h2', { text: 'Enter IMDb ID' });
 
-    const filmID = contentEl.createEl('input', { type: 'text', placeholder: 'e.g. tt0111161' });
+    const filmID = form.createEl('input', { type: 'text', placeholder: 'e.g. tt0111161' });
     filmID.style.width = '100%';
 
-    contentEl.createEl('h2', { text: 'Watched?' });
+    form.createEl('h2', { text: 'Watched?' });
 
-    const watched = contentEl.createEl('input', { type: 'text', placeholder: 'e.g. S*EP*' });
+    const watched = form.createEl('input', { type: 'text', placeholder: 'e.g. S*EP*' });
     watched.style.width = '100%';
 
-    const btn = contentEl.createEl('button', { text: 'Add' });
+    const currentlyWatchingRow = form.createEl('label');
+    currentlyWatchingRow.style.display = 'block';
+    currentlyWatchingRow.style.marginTop = '16px';
+    const currentlyWatching = currentlyWatchingRow.createEl('input', { type: 'checkbox' });
+    currentlyWatchingRow.appendText(' Currently watching');
+
+    const btn = form.createEl('button', { text: 'Add', type: 'submit' });
+    btn.addClass('mod-cta');
     btn.style.marginTop = '10px';
 
-    btn.addEventListener('click', () => {
+    form.addEventListener('submit', event => {
+      event.preventDefault();
       const filmIDTrimed = filmID.value.trim();
       const watchedTrimed = watched.value.trim();
       if (filmIDTrimed) {
-        this.onSubmit(filmIDTrimed, watchedTrimed);
+        this.onSubmit(filmIDTrimed, watchedTrimed, currentlyWatching.checked);
         this.close();
       } else {
         new Notice('Please enter an IMDb ID.');
       }
+    });
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class MigrationConfirmModal extends Modal {
+  constructor(app, fileCount, onConfirm) {
+    super(app);
+    this.fileCount = fileCount;
+    this.onConfirm = onConfirm;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h2', { text: 'Migrate imported films?' });
+    contentEl.createEl('p', {
+      text: `${this.fileCount} imported film ${this.fileCount === 1 ? 'note' : 'notes'} will be updated. Other properties and note content will be preserved.`,
+    });
+
+    const actions = contentEl.createDiv();
+    const cancelButton = actions.createEl('button', { text: 'Cancel' });
+    cancelButton.addEventListener('click', () => this.close());
+
+    const migrateButton = actions.createEl('button', { text: 'Migrate' });
+    migrateButton.addClass('mod-cta');
+    migrateButton.style.marginLeft = '8px';
+    migrateButton.addEventListener('click', async () => {
+      this.close();
+      await this.onConfirm();
     });
   }
 
@@ -140,6 +295,17 @@ class ImdbSettingTab extends PluginSettingTab {
             this.plugin.settings.apiKey = value.trim();
             await this.plugin.saveData(this.plugin.settings);
           })
+      );
+
+    containerEl.createEl('h2', { text: 'Data migration' });
+
+    new Setting(containerEl)
+      .setName('Multiline properties')
+      .setDesc('Add current-watching status, remove Response, and convert legacy values to YAML lists.')
+      .addButton(button =>
+        button
+          .setButtonText('Preview migration')
+          .onClick(() => this.plugin.previewMigration())
       );
   }
 }
