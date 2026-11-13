@@ -11,6 +11,14 @@ const MULTI_VALUE_FIELDS = new Set([
 
 const IMPORTED_FILM_PATH = /^Shows\/data\/tt\d+\.md$/;
 
+// OMDb Year for a finished show is a closed range, e.g. "2010–2015".
+// Ongoing shows end with a dash, e.g. "2019–".
+const ENDED_SERIES_YEAR = /^\d{4}\s*[–-]\s*\d{4}$/;
+
+const RESYNC_DELAY_MS = 150;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 module.exports = class ImdbImportPlugin extends Plugin {
   async onload() {
     // load saved settings
@@ -30,6 +38,45 @@ module.exports = class ImdbImportPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: 'resync-series',
+      name: 'Resync all series from OMDb',
+      callback: () => this.previewSeriesResync(),
+    });
+
+    this.addCommand({
+      id: 'resync-current-note',
+      name: 'Resync current note from OMDb',
+      checkCallback: checking => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || !IMPORTED_FILM_PATH.test(file.path)) {
+          return false;
+        }
+        if (!checking) {
+          this.resyncFiles([file]);
+        }
+        return true;
+      },
+    });
+  }
+
+  async fetchOmdb(filmId) {
+    const url = `https://www.omdbapi.com/?i=${encodeURIComponent(filmId)}&apikey=${this.settings.apiKey}`;
+    const response = await fetch(url);
+    let data = null;
+    try {
+      data = await response.json();
+    } catch (err) {
+      // non-JSON body; handled below
+    }
+
+    if (data && data.Response === 'False') {
+      const error = new Error(data.Error || 'Unknown OMDb error.');
+      error.isLimit = /limit/i.test(error.message);
+      throw error;
+    }
+    if (!response.ok || !data) throw new Error('API request failed.');
+    return data;
   }
 
   async importFilm(filmId, watched, currentlyWatching) {
@@ -43,15 +90,12 @@ module.exports = class ImdbImportPlugin extends Plugin {
       return;
     }
 
-    const url = `https://www.omdbapi.com/?i=${encodeURIComponent(filmId)}&apikey=${this.settings.apiKey}`;
-
     try {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error('API request failed.');
-      const data = await response.json();
-
-      if (data.Response === 'False') {
-        new Notice(`Error: ${data.Error}`);
+      let data;
+      try {
+        data = await this.fetchOmdb(filmId);
+      } catch (err) {
+        new Notice(`Error: ${err.message}`);
         return;
       }
 
@@ -190,6 +234,117 @@ module.exports = class ImdbImportPlugin extends Plugin {
 
     new Notice(`Migration complete: ${migrated} migrated, ${skipped} skipped.`);
   }
+
+  getSeriesFiles() {
+    const ongoing = [];
+    let ended = 0;
+
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!IMPORTED_FILM_PATH.test(file.path)) continue;
+      const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (String(frontmatter?.Type).toLowerCase() !== 'series') continue;
+
+      if (ENDED_SERIES_YEAR.test(String(frontmatter.Year ?? '').trim())) {
+        ended += 1;
+      } else {
+        ongoing.push(file);
+      }
+    }
+
+    return { files: ongoing, ended };
+  }
+
+  previewSeriesResync() {
+    if (!this.settings.apiKey) {
+      new Notice('Please set your OMDb API key in the plugin settings.');
+      return;
+    }
+
+    const { files, ended } = this.getSeriesFiles();
+    if (files.length === 0) {
+      new Notice(`No ongoing series found in Shows/data (${ended} ended series skipped).`);
+      return;
+    }
+
+    const endedText = ended > 0
+      ? ` ${ended} ended ${ended === 1 ? 'series is' : 'series are'} skipped; use "Resync current note" for those.`
+      : '';
+
+    new ConfirmModal(this.app, {
+      title: 'Resync series?',
+      text: `${files.length} ongoing series ${files.length === 1 ? 'note' : 'notes'} will be refreshed from OMDb (${files.length} API ${files.length === 1 ? 'request' : 'requests'}).${endedText} Watched, Currently watching, your own properties, and note content are preserved. If the OMDb daily limit is reached, the resync stops.`,
+      confirmText: 'Resync',
+      onConfirm: () => this.resyncFiles(files),
+    }).open();
+  }
+
+  async resyncFiles(files) {
+    if (!this.settings.apiKey) {
+      new Notice('Please set your OMDb API key in the plugin settings.');
+      return;
+    }
+
+    const progress = new Notice(`Resyncing 0/${files.length}…`, 0);
+    let updated = 0;
+    let unchanged = 0;
+    let failed = 0;
+    const seasonChanges = [];
+    let limitReached = false;
+
+    for (const [index, file] of files.entries()) {
+      if (index > 0) await sleep(RESYNC_DELAY_MS);
+      progress.setMessage(`Resyncing ${index + 1}/${files.length}…`);
+      try {
+        const data = await this.fetchOmdb(file.basename);
+        let changed = false;
+
+        await this.app.fileManager.processFrontMatter(file, frontmatter => {
+          const oldSeasons = frontmatter.totalSeasons;
+          for (const key in data) {
+            if (key === 'Response') continue;
+            const next = this.toFrontmatterValue(key, data[key]);
+            if (JSON.stringify(frontmatter[key]) !== JSON.stringify(next)) {
+              frontmatter[key] = next;
+              changed = true;
+            }
+          }
+          if (oldSeasons !== undefined && String(oldSeasons) !== String(frontmatter.totalSeasons)) {
+            seasonChanges.push(`${frontmatter.Title || file.basename}: ${oldSeasons} → ${frontmatter.totalSeasons}`);
+          }
+        });
+
+        if (changed) updated += 1;
+        else unchanged += 1;
+      } catch (err) {
+        if (err.isLimit) {
+          limitReached = true;
+          break;
+        }
+        console.error(`Failed to resync ${file.path}`, err);
+        failed += 1;
+      }
+    }
+
+    progress.hide();
+    const remaining = files.length - updated - unchanged - failed;
+    let message = limitReached
+      ? `OMDb request limit reached. Resync stopped: ${updated} updated, ${unchanged} unchanged, ${failed} failed, ${remaining} not checked. Try again tomorrow.`
+      : `Resync complete: ${updated} updated, ${unchanged} unchanged, ${failed} failed.`;
+    if (seasonChanges.length > 0) {
+      message += `\nNew seasons:\n${seasonChanges.join('\n')}`;
+    }
+    new Notice(message, 10000);
+  }
+
+  toFrontmatterValue(key, value) {
+    if (MULTI_VALUE_FIELDS.has(key)) {
+      return this.toMultiValueArray(value);
+    }
+    if (typeof value === 'object') {
+      return JSON.stringify(value);
+    }
+    return String(value);
+  }
 };
 
 // Modal with IMDb ID + Watched fields
@@ -272,6 +427,36 @@ class MigrationConfirmModal extends Modal {
   }
 }
 
+class ConfirmModal extends Modal {
+  constructor(app, { title, text, confirmText, onConfirm }) {
+    super(app);
+    this.options = { title, text, confirmText, onConfirm };
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const { title, text, confirmText, onConfirm } = this.options;
+    contentEl.createEl('h2', { text: title });
+    contentEl.createEl('p', { text });
+
+    const actions = contentEl.createDiv();
+    const cancelButton = actions.createEl('button', { text: 'Cancel' });
+    cancelButton.addEventListener('click', () => this.close());
+
+    const confirmButton = actions.createEl('button', { text: confirmText });
+    confirmButton.addClass('mod-cta');
+    confirmButton.style.marginLeft = '8px';
+    confirmButton.addEventListener('click', async () => {
+      this.close();
+      await onConfirm();
+    });
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 // Settings tab to enter API key
 class ImdbSettingTab extends PluginSettingTab {
   constructor(app, plugin) {
@@ -306,6 +491,18 @@ class ImdbSettingTab extends PluginSettingTab {
         button
           .setButtonText('Preview migration')
           .onClick(() => this.plugin.previewMigration())
+      );
+
+    containerEl.createEl('h2', { text: 'Resync' });
+
+    new Setting(containerEl)
+      .setName('Resync series')
+      .setDesc('Refresh all imported series (Type: series) from OMDb, e.g. to pick up new seasons in totalSeasons. Watched, Currently watching, your own properties, and note content are kept.')
+      .addButton(button =>
+        button
+          .setButtonText('Resync series')
+          .setCta()
+          .onClick(() => this.plugin.previewSeriesResync())
       );
   }
 }

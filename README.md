@@ -70,6 +70,19 @@ Ratings: "[{\"Source\":\"Internet Movie Database\",\"Value\":\"8.0/10\"}]"
 
 `Currently watching` is always saved as the YAML boolean `true` or `false`, making it directly filterable in Obsidian Bases. Other OMDb properties remain scalar strings. `Ratings` remains serialized JSON text, while OMDb's internal `Response` field is not saved.
 
+## Resync series
+
+When a show gets a new season, its note still holds the old OMDb data (for example `totalSeasons: "1"`). To refresh it:
+
+- **All ongoing series:** Open **Settings → IMDb Importer** and select **Resync series** under **Resync**, or run **IMDb Importer: Resync all series from OMDb**. Every note in `Shows/data` with `Type: series` is refetched, using one OMDb request per note. Series whose `Year` is a closed range, such as `2010–2015`, have ended and are skipped. Open-ended years, such as `2019–`, and single years are included.
+- **One note:** Open the note and run **IMDb Importer: Resync current note from OMDb**. This works for movies and ended series too.
+
+### API limits
+
+The free OMDb key allows about 1,000 requests per day. The confirmation dialog shows how many requests a resync will use. Requests are sent one at a time with a short pause between them. If OMDb reports that the request limit has been reached, the resync stops immediately and reports how many notes were not checked. Run it again after the quota resets. Notes that were already up to date are simply reported as unchanged.
+
+The resync overwrites only the properties OMDb returns. `Watched`, `Currently watching`, any properties you added yourself, and the note body are kept. When it finishes, a notice lists how many notes were updated and which series gained seasons.
+
 ## Migrate existing imports
 
 Older versions stored multi-value properties as comma-separated strings, included OMDb's `Response` field, and did not have a current-watching property. To update them:
